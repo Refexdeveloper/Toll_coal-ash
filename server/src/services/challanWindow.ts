@@ -19,9 +19,11 @@ export function listedTolls(planned: PlannedToll[] | null | undefined) {
 }
 
 export function parseLoadedAt(dateRaw: unknown, timeRaw: unknown) {
-  const date = parseSheetDate(dateRaw)
+  const fromCell = splitDateTime(dateRaw)
+  const date = fromCell?.date || parseSheetDate(dateRaw)
   if (!date) return null
-  return `${date} ${parseSheetTime(timeRaw) || '00:00:00'}`
+  const time = parseSheetTime(timeRaw) || fromCell?.time || '00:00:00'
+  return `${date} ${time}`
 }
 
 export function assignChallan<T extends ChallanTrip>(vehicles: T[], readTime: string | null) {
@@ -121,6 +123,25 @@ export function assignTripReads<T extends ChallanTrip, R>(
   return result
 }
 
+export function matchReadsToPlanned<T extends { time: string | null, name: string | null, geocode?: string | null }>(
+  planned: PlannedToll[] | null | undefined,
+  reads: T[],
+): T[] {
+  const slots = listedTolls(planned)
+  if (!slots.length) return []
+  const ordered = [...reads].sort((a, b) => (stamp(a.time) ?? Number.POSITIVE_INFINITY) - (stamp(b.time) ?? Number.POSITIVE_INFINITY))
+  if (tollPassIsReverse(slots, ordered)) return []
+  const matched: T[] = []
+  let step = 0
+  for (const read of ordered) {
+    if (step >= slots.length) break
+    if (!tollSlotMatches(slots[step], read.name, read.geocode)) continue
+    matched.push(read)
+    step += 1
+  }
+  return matched
+}
+
 export function tollPassIsReverse(planned: PlannedToll[], reads: { time: string | null, name: string | null, geocode?: string | null }[]) {
   const named = listedTolls(planned).filter((toll) => toll.name.trim() || toll.geocode)
   if (named.length < 2) return false
@@ -198,29 +219,162 @@ function nextIsoDay(iso: string) {
   return at.toISOString().slice(0, 10)
 }
 
-function parseSheetDate(value: unknown) {
+function pad2(value: number) {
+  return String(value).padStart(2, '0')
+}
+
+function isoDate(year: number, month: number, day: number) {
+  if (day < 1 || day > 31 || month < 1 || month > 12 || year < 1970 || year > 2100) return null
+  return `${year}-${pad2(month)}-${pad2(day)}`
+}
+
+function isoTime(hour: number, minute: number, second = 0) {
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) return null
+  return `${pad2(hour)}:${pad2(minute)}:${pad2(second)}`
+}
+
+function fromExcelSerial(serial: number) {
+  if (!Number.isFinite(serial) || serial < 20000 || serial >= 80000) return null
+  const whole = Math.floor(serial)
+  const fraction = serial - whole
+  // Excel's day 0 is 1899-12-30; 25569 days later is the Unix epoch.
+  const utc = new Date(Date.UTC(1970, 0, 1) + Math.round((whole - 25569) * 86400000))
+  if (!Number.isFinite(utc.getTime())) return null
+  const date = isoDate(utc.getUTCFullYear(), utc.getUTCMonth() + 1, utc.getUTCDate())
+  if (!date) return null
+  const totalSeconds = Math.round(fraction * 86400)
+  const hour = Math.floor(totalSeconds / 3600) % 24
+  const minute = Math.floor((totalSeconds % 3600) / 60)
+  const second = totalSeconds % 60
+  return { date, time: isoTime(hour, minute, second) || '00:00:00' }
+}
+
+function fromDateObject(value: Date) {
+  if (!Number.isFinite(value.getTime())) return null
+  const date = isoDate(value.getFullYear(), value.getMonth() + 1, value.getDate())
+  if (!date) return null
+  return {
+    date,
+    time: isoTime(value.getHours(), value.getMinutes(), value.getSeconds()) || '00:00:00',
+  }
+}
+
+function splitDateTime(value: unknown): { date: string, time: string } | null {
+  if (value instanceof Date) return fromDateObject(value)
+  if (typeof value === 'number') return fromExcelSerial(value)
   const text = String(value ?? '').trim()
   if (!text) return null
-  const iso = text.match(/^(\d{4})-(\d{2})-(\d{2})/)
-  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`
-  const local = text.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})/)
-  if (!local) return null
-  let day = Number(local[1])
-  let month = Number(local[2])
-  let year = Number(local[3])
-  if (year < 100) year += 2000
-  if (month > 12 && day >= 1 && day <= 12) {
-    const swapped = day
-    day = month
-    month = swapped
+  if (/^\d+(\.\d+)?$/.test(text)) return fromExcelSerial(Number(text))
+
+  const iso = text.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/)
+  if (iso) {
+    const date = isoDate(Number(iso[1]), Number(iso[2]), Number(iso[3]))
+    if (!date) return null
+    if (iso[4] != null) {
+      return { date, time: isoTime(Number(iso[4]), Number(iso[5]), Number(iso[6] || 0)) || '00:00:00' }
+    }
+    return { date, time: '00:00:00' }
   }
-  if (day < 1 || day > 31 || month < 1 || month > 12) return null
-  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+
+  const local = text.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AaPp][Mm])?)?/)
+  if (local) {
+    let day = Number(local[1])
+    let month = Number(local[2])
+    let year = Number(local[3])
+    if (year < 100) year += 2000
+    if (month > 12 && day >= 1 && day <= 12) {
+      const swapped = day
+      day = month
+      month = swapped
+    }
+    const date = isoDate(year, month, day)
+    if (!date) return null
+    if (local[4] != null) {
+      let hour = Number(local[4])
+      const minute = Number(local[5])
+      const second = Number(local[6] || 0)
+      const meridiem = local[7]?.toLowerCase()
+      if (meridiem) {
+        if (hour < 1 || hour > 12) return { date, time: '00:00:00' }
+        if (meridiem === 'am') hour = hour === 12 ? 0 : hour
+        if (meridiem === 'pm') hour = hour === 12 ? 12 : hour + 12
+      }
+      return { date, time: isoTime(hour, minute, second) || '00:00:00' }
+    }
+    return { date, time: '00:00:00' }
+  }
+
+  const named = text.match(/^(\d{1,2})\s+([A-Za-z]{3,9})\s+(\d{2,4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AaPp][Mm])?)?/)
+    || text.match(/^([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{2,4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AaPp][Mm])?)?/)
+  if (named) {
+    const months: Record<string, number> = {
+      jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
+      may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8,
+      sep: 9, sept: 9, september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12,
+    }
+    let day: number
+    let monthName: string
+    let year: number
+    let hourRaw: string | undefined
+    let minuteRaw: string | undefined
+    let secondRaw: string | undefined
+    let meridiemRaw: string | undefined
+    if (/^\d/.test(named[1])) {
+      day = Number(named[1])
+      monthName = named[2]
+      year = Number(named[3])
+      hourRaw = named[4]
+      minuteRaw = named[5]
+      secondRaw = named[6]
+      meridiemRaw = named[7]
+    } else {
+      monthName = named[1]
+      day = Number(named[2])
+      year = Number(named[3])
+      hourRaw = named[4]
+      minuteRaw = named[5]
+      secondRaw = named[6]
+      meridiemRaw = named[7]
+    }
+    if (year < 100) year += 2000
+    const month = months[monthName.toLowerCase()]
+    const date = month ? isoDate(year, month, day) : null
+    if (!date) return null
+    if (hourRaw != null) {
+      let hour = Number(hourRaw)
+      const minute = Number(minuteRaw)
+      const second = Number(secondRaw || 0)
+      const meridiem = meridiemRaw?.toLowerCase()
+      if (meridiem) {
+        if (hour < 1 || hour > 12) return { date, time: '00:00:00' }
+        if (meridiem === 'am') hour = hour === 12 ? 0 : hour
+        if (meridiem === 'pm') hour = hour === 12 ? 12 : hour + 12
+      }
+      return { date, time: isoTime(hour, minute, second) || '00:00:00' }
+    }
+    return { date, time: '00:00:00' }
+  }
+
+  return null
+}
+
+function parseSheetDate(value: unknown) {
+  return splitDateTime(value)?.date || null
 }
 
 function parseSheetTime(value: unknown) {
+  if (value instanceof Date) return fromDateObject(value)?.time || null
+  if (typeof value === 'number') {
+    if (value >= 0 && value < 1) return fromExcelSerial(25569 + value)?.time || null
+    return fromExcelSerial(value)?.time || null
+  }
   const text = String(value ?? '').trim()
   if (!text) return null
+  if (/^\d+(\.\d+)?$/.test(text)) {
+    const serial = Number(text)
+    if (serial >= 0 && serial < 1) return fromExcelSerial(25569 + serial)?.time || null
+    return fromExcelSerial(serial)?.time || null
+  }
   const match = text.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AaPp][Mm])?$/)
   if (!match) return null
   let hour = Number(match[1])
@@ -235,7 +389,7 @@ function parseSheetTime(value: unknown) {
   } else if (hour > 23) {
     return null
   }
-  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}:${String(second).padStart(2, '0')}`
+  return isoTime(hour, minute, second)
 }
 
 function stamp(value: string | null | undefined) {

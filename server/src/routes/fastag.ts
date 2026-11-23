@@ -12,7 +12,7 @@ import {
   exportReadsByIds,
   rejectedRowsWorkbook,
   notCompletedTripsWorkbook,
-  dropSavedDuplicates,
+  validateSheetUpload,
   getBatchDetail,
   getCombinedDetail,
   exportBatchesExcel,
@@ -145,7 +145,7 @@ router.post('/preview', upload.single('file'), async (req, res) => {
   if (!/\.(xlsx|xls|csv)$/i.test(name)) return fail(res, 'Upload an .xlsx, .xls, or .csv file')
   try {
     const extracted = extractSheetRows(file.buffer)
-    const fresh = await dropSavedDuplicates(extracted.rows)
+    const fresh = await validateSheetUpload(name, extracted.rows)
     const duplicates = [...extracted.duplicates, ...fresh.duplicates]
     return okItem(res, {
       filename: name,
@@ -353,7 +353,7 @@ router.post('/batches', upload.single('file'), async (req, res) => {
   }
   try {
     const extracted = extractSheetRows(file.buffer)
-    const fresh = await dropSavedDuplicates(extracted.rows)
+    const fresh = await validateSheetUpload(name, extracted.rows)
     if (!fresh.rows.length) {
       if (fresh.duplicates.length) return fail(res, fresh.duplicates.map((item) => item.message))
       if (extracted.errors.length) return fail(res, extracted.errors.map((item) => item.message))

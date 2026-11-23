@@ -61,7 +61,7 @@ function quarterBounds(year, quarter) {
 }
 
 function isDuplicateData(message) {
-  return /duplicate data/i.test(String(message || ""));
+  return /duplicate (data|file)/i.test(String(message || ""));
 }
 
 function isNestedApiFailure(message) {
@@ -349,7 +349,10 @@ export default function Fastag() {
       setPreview(data);
       setUploadErrors(problems.map((item) => item.message));
       const repeated = (data.duplicates || []).filter((item) => isDuplicateData(item.message)).length;
-      if (repeated && !data.valid_rows) {
+      const sameFile = (data.duplicates || []).some((item) => /duplicate file/i.test(item.message || ""));
+      if (sameFile && !data.valid_rows) {
+        toast.error("This Excel was already uploaded and no trips were fetched. Use Re-run failed on that sheet.");
+      } else if (repeated && !data.valid_rows) {
         toast.error("Duplicate data. These challans are already uploaded for this project and date.");
       } else if (repeated) {
         toast.flag(`Duplicate data. ${repeated} row${repeated === 1 ? " is" : "s are"} already uploaded and will not be fetched again.`);
@@ -389,7 +392,8 @@ export default function Fastag() {
     } catch (error) {
       const messages = error.messages || [error.message];
       setUploadErrors(messages);
-      if (messages.every((message) => isDuplicateData(message))) toast.error("Duplicate data. These challans are already uploaded for this project and date.");
+      if (messages.some((message) => /duplicate file/i.test(message))) toast.error("This Excel was already uploaded and no trips were fetched. Use Re-run failed on that sheet.");
+      else if (messages.every((message) => isDuplicateData(message))) toast.error("Duplicate data. These challans are already uploaded for this project and date.");
       else toast.error(messages.length > 1 ? `${messages.length} rows were not imported` : error.message);
     } finally {
       setBusy("");

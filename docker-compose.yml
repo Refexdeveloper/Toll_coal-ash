@@ -1,18 +1,30 @@
 services:
   coal-ash:
-    image: node:18
+    image: node:20
     container_name: coal-ash
     working_dir: /app/server
     volumes:
       - ./server:/app/server
       - ./client:/app/client
-    command: npm start
+    # client/out is gitignored, so rebuild on every up. tsx is required by npm start.
+    command: >
+      sh -c "npm install --include=dev
+      && npm --prefix /app/client install
+      && npm --prefix /app/client run build
+      && npm start"
     env_file:
       - ./server/.env
+    environment:
+      HOST: 0.0.0.0
+      SERVE_CLIENT: "true"
+    # Lets DB_HOST=host.docker.internal reach MySQL on the Linux host.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     expose:
       - "4090"
     ports:
       - "4090:4090"
+    restart: unless-stopped
     networks:
       - proxy
 

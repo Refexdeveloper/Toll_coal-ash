@@ -6,9 +6,33 @@ import { ensureAppColumns } from '../db/ensure.js'
 import { runPendingSchemaMigrations } from '../services/schemaMigrate.js'
 import { logAction } from '../services/actionLog.js'
 import { collectionStatus, runCollectionNow, saveCollectionSettings } from '../services/gpsScheduler.js'
+import { backupFilename, writeDatabaseBackup, type BackupMode } from '../services/dbBackup.js'
 
 const router = Router()
 router.use(requireAdmin)
+
+router.get('/backup', async (req, res) => {
+  const raw = String(req.query.mode || 'data').toLowerCase()
+  const mode: BackupMode = raw === 'full' || raw === 'schema' ? 'full' : 'data'
+  const filename = backupFilename(mode)
+  try {
+    await logAction({
+      userId: req.user?.id,
+      email: req.user?.email,
+      actionType: 'export',
+      itemType: 'database',
+      itemId: mode,
+      note: `Started ${filename} (${mode === 'full' ? 'schema + data' : 'data only'})`,
+    })
+    res.setHeader('Content-Type', 'application/sql; charset=utf-8')
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`)
+    await writeDatabaseBackup(res, mode)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Backup failed'
+    if (!res.headersSent) return fail(res, message, 500)
+    try { res.end() } catch { /* ignore */ }
+  }
+})
 
 router.get('/roles', async (_req, res) => {
   return okItem(res, await listRoles())

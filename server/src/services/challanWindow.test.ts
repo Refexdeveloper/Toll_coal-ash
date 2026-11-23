@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import * as XLSX from 'xlsx'
-import { assignChallan, assignTripReads, parseLoadedAt, tollPassIsReverse } from './challanWindow.js'
+import { assignChallan, assignTripReads, matchReadsToPlanned, parseLoadedAt, tollPassIsReverse } from './challanWindow.js'
 import { extractSheetRows } from './fastag.js'
 
 test('sheet date and loading time become a trip start', () => {
@@ -11,6 +11,11 @@ test('sheet date and loading time become a trip start', () => {
   assert.equal(parseLoadedAt('11-10-26', '5:40 PM'), '2026-10-11 17:40:00')
   assert.equal(parseLoadedAt('10/23/26', '2:19'), '2026-10-23 02:19:00')
   assert.equal(parseLoadedAt('10/25/26', '3:03'), '2026-10-25 03:03:00')
+  assert.equal(parseLoadedAt('11-10-26 2:01 AM', null), '2026-10-11 02:01:00')
+  assert.equal(parseLoadedAt('02 Nov 2026', '6:09'), '2026-11-02 06:09:00')
+  // Excel serial for 2026-10-23
+  assert.equal(parseLoadedAt(46318, '2:19'), '2026-10-23 02:19:00')
+  assert.equal(parseLoadedAt(46318.090972, null), '2026-10-23 02:11:00')
 })
 
 test('a toll is given to one challan and does not overlap the next trip', () => {
@@ -167,6 +172,35 @@ test('a trip can list up to ten tolls and closes after the ones that are filled'
   assert.deepEqual(assignTripReads(trips, reverse).get(1), [])
 })
 
+test('plaza name columns before Toll Update are the planned outbound order', () => {
+  const book = XLSX.utils.book_new()
+  const sheet = XLSX.utils.aoa_to_sheet([
+    ['S.No.', 'Date', 'Project Name', 'Challan No', 'Vehicle No.', 'Loading Time', 'From', 'To', 'Akshda toll', 'Toll 1 Update', 'mandawn', 'Toll 2 Update'],
+    ['1', '03-11-2026', 'Tanda', '100', 'UP53AT1234', '14:00', 'TANDA', 'Basti', 'Akshda TOLL PLAZA', '', 'Mandawnagar Toll Plaza', ''],
+  ])
+  XLSX.utils.book_append_sheet(book, sheet, 'Trips')
+  const extracted = extractSheetRows(XLSX.write(book, { type: 'buffer', bookType: 'xlsx' }) as Buffer)
+  assert.deepEqual(extracted.rows[0].planned_tolls, [
+    { name: 'Akshda TOLL PLAZA', geocode: null, at: null },
+    { name: 'Mandawnagar Toll Plaza', geocode: null, at: null },
+  ])
+  const planned = extracted.rows[0].planned_tolls || []
+  const reads = [
+    { time: '2026-11-03 15:43:30', name: 'Akshda TOLL PLAZA', geocode: '26.7,83.2' },
+    { time: '2026-11-03 16:17:58', name: 'Mandawnagar Toll Plaza', geocode: '26.8,82.7' },
+    { time: '2026-11-03 23:58:44', name: 'Mandawnagar Toll Plaza', geocode: '26.8,82.7' },
+    { time: '2026-11-04 00:08:45', name: 'Akshda TOLL PLAZA', geocode: '26.7,83.2' },
+  ]
+  const matched = matchReadsToPlanned(planned, reads)
+  assert.equal(matched.length, 2)
+  assert.equal(matched[0].time, '2026-11-03 15:43:30')
+  assert.equal(matched[1].time, '2026-11-03 16:17:58')
+  assert.deepEqual(assignTripReads([{ id: 1, loaded_at: '2026-11-03 14:00:00', planned_tolls: planned }], reads.map((read) => ({ ...read, record: read.time }))).get(1), [
+    '2026-11-03 15:43:30',
+    '2026-11-03 16:17:58',
+  ])
+})
+
 test('Toll 1 to Toll 3 columns are kept and Update columns are ignored on upload', () => {
   const book = XLSX.utils.book_new()
   const sheet = XLSX.utils.aoa_to_sheet([
@@ -224,4 +258,17 @@ test('a month-first sheet date and a spaced To heading are kept', () => {
   assert.equal(extracted.rows.length, 1)
   assert.equal(extracted.rows[0].loaded_at, '2026-10-23 02:19:00')
   assert.equal(extracted.rows[0].to_location, 'MBPL Drug')
+})
+
+test('an Excel date serial in the Date column is captured on upload', () => {
+  const book = XLSX.utils.book_new()
+  const sheet = XLSX.utils.aoa_to_sheet([
+    ['S.No.', 'Date', 'Project Name', 'Challan No', 'Vehicle No.', 'Loading Time', 'From', 'To'],
+    ['1', 46318, 'CSPGCL-2', '2577', 'CG12BQ9917', '2:19', 'CSPGCL Marwa', 'MBPL Drug'],
+  ])
+  if (sheet['B2']) sheet['B2'].t = 'n'
+  XLSX.utils.book_append_sheet(book, sheet, 'Trips')
+  const extracted = extractSheetRows(XLSX.write(book, { type: 'buffer', bookType: 'xlsx' }) as Buffer)
+  assert.equal(extracted.rows.length, 1)
+  assert.equal(extracted.rows[0].loaded_at, '2026-10-23 02:19:00')
 })

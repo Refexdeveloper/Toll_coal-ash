@@ -11,6 +11,7 @@ export default function Admin() {
   const [saving, setSaving] = useState(false);
   const [migrating, setMigrating] = useState(false);
   const [migration, setMigration] = useState(null);
+  const [backingUp, setBackingUp] = useState("");
   const [gpsJob, setGpsJob] = useState(null);
   const [gpsHours, setGpsHours] = useState("2");
   const [gpsSpeed, setGpsSpeed] = useState("1");
@@ -67,6 +68,22 @@ export default function Admin() {
       toast.error(error.message);
     } finally {
       setMigrating(false);
+    }
+  }
+
+  async function pullBackup(mode) {
+    const full = mode === "full";
+    if (!window.confirm(full
+      ? "Download a full backup with CREATE TABLE schema and all row data as a .sql file?"
+      : "Download a data-only backup of every table as a .sql file?")) return;
+    setBackingUp(mode);
+    try {
+      const downloaded = await api.adminBackup(mode);
+      toast.success(`Downloaded ${downloaded.filename}`);
+    } catch (error) {
+      toast.error(error.message);
+    } finally {
+      setBackingUp("");
     }
   }
 
@@ -131,6 +148,18 @@ export default function Admin() {
             <p>Already applied: {migration.skipped?.length ? migration.skipped.join(", ") : "none"}</p>
           </div>
         ) : null}
+      </Box>
+
+      <Box title="Pull the backup">
+        <p className="text-muted">Download every table in this database as a <code>backup.sql</code> file. Use data only to copy rows into an existing schema, or schema + data for a full recreate.</p>
+        <div className="ft-actions">
+          <button type="button" className="btn btn-theme btn-sm" disabled={Boolean(backingUp)} onClick={() => pullBackup("data")}>
+            {backingUp === "data" ? "Preparing data backup…" : "Pull the backup (data only)"}
+          </button>
+          <button type="button" className="btn btn-default btn-sm" disabled={Boolean(backingUp)} onClick={() => pullBackup("full")}>
+            {backingUp === "full" ? "Preparing full backup…" : "Pull the backup (schema + data)"}
+          </button>
+        </div>
       </Box>
 
       <Box title="Automatic GPS history">

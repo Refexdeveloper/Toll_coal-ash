@@ -3,7 +3,7 @@ import { all, get, run } from '../db/index.js'
 import { logAction } from './actionLog.js'
 import { clock } from '../utils/clock.js'
 import { qualifyReads } from './routeQualify.js'
-import { assignTripReads, listedTolls, MAX_PLANNED_TOLLS, parseLoadedAt, parsePlannedTollTime, tollPassIsReverse, type PlannedToll } from './challanWindow.js'
+import { assignTripReads, listedTolls, matchReadsToPlanned, MAX_PLANNED_TOLLS, parseLoadedAt, parsePlannedTollTime, tollPassIsReverse, type PlannedToll } from './challanWindow.js'
 
 const PLATE = /^(?:[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{1,4}|\d{2}BH\d{4}[A-Z]{1,2})$/
 const INLINE = /[A-Z]{2}\s*-?\s*\d{1,2}\s*-?\s*[A-Z]{1,3}\s*-?\s*\d{1,4}|\d{2}\s*-?\s*BH\s*-?\s*\d{4}\s*-?\s*[A-Z]{1,2}/gi
@@ -15,10 +15,11 @@ const TIME_HINT = /loading\s*time|\btime\b/i
 const TRIP_HINT = /\btrip\b/i
 const FROM_HINT = /^(from|source)$|\bfrom\s*(location|site|place|coord)/i
 const TO_HINT = /^(to|destination)$|\bto\s*(location|site|place|coord)/i
-const TOLL_NAME_HINT = /toll\s*name|^toll\s*\d+$|^toll\b/i
+const TOLL_NAME_HINT = /toll\s*name|^toll\s*\d+$|\btoll\b/i
 const TOLL_UPDATE_HINT = /update/i
 const TOLL_TIMING_HINT = /^(?:timing|time)(?:\s*\d+)?$/i
 const GEO_HINT = /^(?:geo\s*code|geocode)(?:\s*\d+)?$/i
+const TOLL_UPDATE_COL = /^toll\s*\d*\s*update|^toll\s*update\s*\d*$/i
 const MAX_VEHICLES = 5000
 const READ_LIMIT = 50000
 
@@ -133,8 +134,23 @@ function columnIndex(header: string[], hint: RegExp) {
 function rowIsHeader(row: (string | number | null)[]) {
   return row.some((cell) => {
     const text = String(cell ?? '')
-    return HEADER_HINT.test(text) || CHALLAN_HINT.test(text) || PROJECT_HINT.test(text) || TRIP_HINT.test(text) || FROM_HINT.test(text) || TO_HINT.test(text)
+    return HEADER_HINT.test(text) || CHALLAN_HINT.test(text) || PROJECT_HINT.test(text) || DATE_HINT.test(text)
+      || TIME_HINT.test(text) || TRIP_HINT.test(text) || FROM_HINT.test(text) || TO_HINT.test(text)
   })
+}
+
+function dateColumnIndex(header: string[]) {
+  const exact = header.findIndex((cell) => /^(loading\s*)?date$/i.test(String(cell || '').trim()))
+  if (exact >= 0) return exact
+  return header.findIndex((cell) => DATE_HINT.test(cell) && !TOLL_UPDATE_HINT.test(cell))
+}
+
+function loadingTimeColumnIndex(header: string[], tollGroups: { time: number }[]) {
+  const exact = header.findIndex((cell, index) => (
+    /loading\s*time/i.test(cell) && !tollGroups.some((group) => group.time === index)
+  ))
+  if (exact >= 0) return exact
+  return header.findIndex((cell, index) => TIME_HINT.test(cell) && !tollGroups.some((group) => group.time === index))
 }
 
 function rowIsBlank(row: (string | number | null)[]) {
@@ -142,13 +158,14 @@ function rowIsBlank(row: (string | number | null)[]) {
 }
 
 export function extractSheetRows(buffer: Buffer): { rows: SheetVehicle[], errors: SheetRowError[], duplicates: SheetRowError[], totalRows: number } {
-  const workbook = XLSX.read(buffer, { type: 'buffer', raw: false })
+  // raw:true keeps Excel date cells as serial numbers so timezone shifts do not drop the day.
+  const workbook = XLSX.read(buffer, { type: 'buffer', cellDates: false, cellText: false })
   const sheetName = workbook.SheetNames[0]
   if (!sheetName) return { rows: [], errors: [], duplicates: [], totalRows: 0 }
   const sheet = workbook.Sheets[sheetName]
-  const rows = XLSX.utils.sheet_to_json<(string | number | null)[]>(sheet, {
+  const rows = XLSX.utils.sheet_to_json<(string | number | Date | null)[]>(sheet, {
     header: 1,
-    raw: false,
+    raw: true,
     defval: '',
     blankrows: true,
   })
@@ -162,11 +179,9 @@ export function extractSheetRows(buffer: Buffer): { rows: SheetVehicle[], errors
     : []
   const projectCol = hasHeader ? columnIndex(header, PROJECT_HINT) : -1
   const challanCol = hasHeader ? columnIndex(header, CHALLAN_HINT) : -1
-  const dateCol = hasHeader ? columnIndex(header, DATE_HINT) : -1
   const tollGroups = hasHeader ? sheetTollGroups(header).slice(0, MAX_PLANNED_TOLLS) : []
-  const timeCol = hasHeader
-    ? header.findIndex((cell, index) => TIME_HINT.test(cell) && !tollGroups.some((group) => group.time === index))
-    : -1
+  const dateCol = hasHeader ? dateColumnIndex(header) : -1
+  const timeCol = hasHeader ? loadingTimeColumnIndex(header, tollGroups) : -1
   const tripCol = hasHeader ? columnIndex(header, TRIP_HINT) : -1
   const fromCol = hasHeader ? columnIndex(header, FROM_HINT) : -1
   const toCol = hasHeader ? columnIndex(header, TO_HINT) : -1
@@ -284,11 +299,17 @@ function challanProjectDateKey(challan: string | null | undefined, project: stri
 
 export async function dropSavedDuplicates(rows: SheetVehicle[]) {
   const challans = [...new Set(rows.map((row) => String(row.challan_id ?? '').trim()).filter(Boolean))]
-  const saved = new Map<string, string>()
+  const saved = new Map<string, { filename: string, fetched: boolean }>()
   for (let start = 0; start < challans.length; start += 500) {
     const part = challans.slice(start, start + 500)
-    const found = await all<{ challan_id: string | null, project_name: string | null, loaded_at: string | null, filename: string }>(
-      `SELECT v.challan_id, v.project_name, v.loaded_at, b.filename
+    const found = await all<{
+      challan_id: string | null
+      project_name: string | null
+      loaded_at: string | null
+      filename: string
+      status: string
+    }>(
+      `SELECT v.challan_id, v.project_name, v.loaded_at, v.status, b.filename
        FROM fastag_vehicles v
        INNER JOIN fastag_batches b ON b.id = v.batch_id
        WHERE v.challan_id IN (${part.map(() => '?').join(', ')})
@@ -297,7 +318,9 @@ export async function dropSavedDuplicates(rows: SheetVehicle[]) {
     )
     for (const item of found) {
       const key = challanProjectDateKey(item.challan_id, item.project_name, item.loaded_at)
-      if (!saved.has(key)) saved.set(key, item.filename)
+      if (!saved.has(key)) {
+        saved.set(key, { filename: item.filename, fetched: item.status === 'ok' })
+      }
     }
   }
   const kept: SheetVehicle[] = []
@@ -310,14 +333,48 @@ export async function dropSavedDuplicates(rows: SheetVehicle[]) {
     }
     const day = String(row.loaded_at ?? '').slice(0, 10)
     const label = row.row ? `Row ${row.row}: ` : ''
+    const unfetched = where.fetched
+      ? ''
+      : ' No trips were fetched for it. Use Re-run failed on that sheet instead of uploading again.'
     duplicates.push({
       row: row.row ?? 0,
       vehicle_reg_no: row.vehicle_reg_no,
       challan_id: row.challan_id,
-      message: `${label}Duplicate data. Challan ${row.challan_id} for ${row.project_name || 'this project'}${day ? ` on ${day}` : ''} is already uploaded in ${where}`,
+      message: `${label}Duplicate data. Challan ${row.challan_id} for ${row.project_name || 'this project'}${day ? ` on ${day}` : ''} is already uploaded in ${where.filename}.${unfetched}`,
     })
   }
   return { rows: kept, duplicates }
+}
+
+export async function validateSheetUpload(filename: string, rows: SheetVehicle[]) {
+  const fresh = await dropSavedDuplicates(rows)
+  const sameFile = await get<{ id: number, filename: string, vehicle_count: number, ok_count: number }>(
+    `SELECT id, filename, vehicle_count, ok_count
+     FROM fastag_batches
+     WHERE source = 'excel' AND LOWER(filename) = LOWER(?)
+     ORDER BY id DESC
+     LIMIT 1`,
+    [String(filename || '').trim()],
+  )
+  const duplicates = [...fresh.duplicates]
+  if (sameFile && Number(sameFile.vehicle_count) > 0 && Number(sameFile.ok_count) === 0) {
+    duplicates.unshift({
+      row: 0,
+      vehicle_reg_no: null,
+      challan_id: null,
+      message: `Duplicate file. ${sameFile.filename} was already uploaded and no trips were fetched. Open that sheet and use Re-run failed instead of uploading again.`,
+    })
+    return { rows: [] as SheetVehicle[], duplicates }
+  }
+  if (sameFile && Number(sameFile.vehicle_count) > 0 && !fresh.rows.length && fresh.duplicates.length) {
+    duplicates.unshift({
+      row: 0,
+      vehicle_reg_no: null,
+      challan_id: null,
+      message: `Duplicate file. ${sameFile.filename} was already uploaded. These trips are already in the system.`,
+    })
+  }
+  return { rows: fresh.rows, duplicates }
 }
 
 export function extractPlates(buffer: Buffer): string[] {
@@ -336,6 +393,16 @@ function sheetTollGroups(header: string[]) {
     used.add(name)
     used.add(index)
     if (time >= 0) used.add(time)
+  })
+  // "Akshda toll" | "Toll 1 Update" | "mandawn" | "Toll 2 Update"
+  header.forEach((cell, index) => {
+    if (!TOLL_UPDATE_COL.test(cell)) return
+    const name = index - 1
+    if (name < 0 || used.has(name) || used.has(index)) return
+    if (TOLL_UPDATE_HINT.test(header[name] || '')) return
+    groups.push({ name, geo: -1, time: -1 })
+    used.add(name)
+    used.add(index)
   })
   header.forEach((cell, index) => {
     if (used.has(index) || TOLL_UPDATE_HINT.test(cell) || !TOLL_NAME_HINT.test(cell)) return
@@ -400,7 +467,15 @@ function buildTripExportRows(vehicles: FastagVehicle[], reads: FastagRead[], fil
   for (const vehicle of vehicles) {
     const planned = storedTolls(vehicle.planned_tolls)
     const mine = byVehicle.get(vehicle.id) || []
-    tollCount = Math.max(tollCount, planned.length, mine.length)
+    const matched = planned.length
+      ? matchReadsToPlanned(planned, mine.map((read) => ({
+        time: read.reader_read_time,
+        name: read.toll_plaza_name,
+        geocode: read.toll_plaza_geocode,
+        read,
+      }))).map((item) => item.read)
+      : []
+    tollCount = Math.max(tollCount, planned.length || matched.length)
   }
   tollCount = Math.min(Math.max(tollCount, 1), MAX_PLANNED_TOLLS)
 
@@ -409,7 +484,18 @@ function buildTripExportRows(vehicles: FastagVehicle[], reads: FastagRead[], fil
     if (!vehicleMatchesTripExport(vehicle, filters)) return
     const planned = storedTolls(vehicle.planned_tolls)
     const mine = byVehicle.get(vehicle.id) || []
-    if (hasReadFilter && !mine.some((read) => matchesExport(read, filters))) return
+    const matched = planned.length
+      ? matchReadsToPlanned(planned, mine.map((read) => ({
+        time: read.reader_read_time,
+        name: read.toll_plaza_name,
+        geocode: read.toll_plaza_geocode,
+        read,
+      }))).map((item) => item.read)
+      : []
+    if (hasReadFilter) {
+      const check = matched.length ? matched : mine
+      if (!check.some((read) => matchesExport(read, filters))) return
+    }
     const loaded = String(vehicle.loaded_at || '')
     const row: Record<string, string | number> = {
       'S.No.': index + 1,
@@ -425,13 +511,15 @@ function buildTripExportRows(vehicles: FastagVehicle[], reads: FastagRead[], fil
       To: vehicle.to_location || '',
     }
     if (sourceName) row.Source = sourceName(vehicle.batch_id)
+    const slots = planned.length ? planned : matched.map((read) => ({ name: read.toll_plaza_name || '', geocode: read.toll_plaza_geocode, at: null }))
+    const filled = planned.length ? matched : []
     for (let slot = 0; slot < tollCount; slot += 1) {
-      const toll = planned[slot]
-      const read = mine[slot]
-      row[`Toll ${slot + 1}`] = toll?.name || read?.toll_plaza_name || ''
+      const toll = slots[slot]
+      const read = filled[slot]
+      row[`Toll ${slot + 1}`] = toll?.name || ''
       row[`Toll ${slot + 1} Update`] = read ? formatTollUpdate(read) : ''
     }
-    row.Status = tripStatusLabel(vehicle, planned.length, mine.length)
+    row.Status = tripStatusLabel(vehicle, planned.length, filled.length)
     rows.push(row)
   })
   rows.forEach((row, index) => { row['S.No.'] = index + 1 })

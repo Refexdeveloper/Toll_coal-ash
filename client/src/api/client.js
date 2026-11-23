@@ -102,6 +102,7 @@ export const api = {
   adminRoles: () => request("/admin/roles"),
   saveAdminRoles: (gps) => request("/admin/roles", { method: "PUT", json: { gps } }),
   runMigrations: () => request("/admin/migrate", { method: "POST" }),
+  adminBackup: (mode = "data") => request(`/admin/backup?mode=${encodeURIComponent(mode)}`, { download: true }),
   gpsCollectionSettings: () => request("/admin/gps-collection"),
   saveGpsCollectionSettings: (body) => request("/admin/gps-collection", { method: "PUT", json: body }),
   runGpsCollection: () => request("/admin/gps-collection/run", { method: "POST" }),

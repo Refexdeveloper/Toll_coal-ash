@@ -9,19 +9,23 @@ let pool: Pool | null = null
 
 export async function waitForDatabase() {
   const host = process.env.DB_HOST || 'localhost'
+  const port = Number(process.env.DB_PORT || 3306)
+  const database = process.env.DB_NAME || '3i_Sales_funnel'
   const deadline = Date.now() + 90_000
   let last = 'database not ready'
+  console.log(`Connecting to MySQL at ${host}:${port}/${database}...`)
   while (Date.now() < deadline) {
     try {
       await getPool().query('SELECT 1')
+      console.log(`MySQL ready at ${host}:${port}/${database}`)
       return
     } catch (error) {
       last = error instanceof Error ? error.message : String(error)
-      console.log(`Waiting for MySQL at ${host}...`)
+      console.log(`Waiting for MySQL at ${host}:${port}... ${last}`)
       await new Promise((resolve) => setTimeout(resolve, 3000))
     }
   }
-  throw new Error(`Could not reach MySQL at ${host}: ${last}`)
+  throw new Error(`Could not reach MySQL at ${host}:${port}: ${last}`)
 }
 
 export function getPool() {
@@ -34,6 +38,7 @@ export function getPool() {
       database: process.env.DB_NAME || '3i_Sales_funnel',
       waitForConnections: true,
       connectionLimit: 20,
+      connectTimeout: 5_000,
       namedPlaceholders: false,
       timezone: 'Z',
       dateStrings: true,
