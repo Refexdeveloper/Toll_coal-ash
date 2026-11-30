@@ -419,9 +419,21 @@ function formatTollUpdate(read: Pick<FastagRead, 'reader_read_time' | 'toll_plaz
   return [time, location].filter(Boolean).join(' | ')
 }
 
-function tripStatusLabel(filledCount: number, storedCount = 0) {
-  // Any fetched toll read means the trip has toll data, even if planned slots are only partly matched.
-  if (filledCount > 0 || storedCount > 0) return 'Completed'
+function tripStatusLabel(
+  vehicle: Pick<FastagVehicle, 'status' | 'read_count'>,
+  filledCount: number,
+  storedCount = 0,
+) {
+  // Completed when tolls were fetched/stored for this trip — even if export rematch
+  // drops reverse passes or only fills some planned slots.
+  if (
+    filledCount > 0
+    || storedCount > 0
+    || vehicle.status === 'ok'
+    || Number(vehicle.read_count || 0) > 0
+  ) {
+    return 'Completed'
+  }
   return 'Toll not fetched'
 }
 
@@ -472,16 +484,9 @@ function uploadStampParts(raw: string | null | undefined) {
   }
 }
 
-function buildTripExportRows(
-  vehicles: FastagVehicle[],
-  reads: FastagRead[],
-  filters: ExportFilters = {},
-  sourceName?: (batchId: number) => string,
-  uploadedAt?: (batchId: number) => string,
-) {
-  const kept = dropReversePasses(vehicles, reads)
+function groupReadsByVehicle(reads: FastagRead[]) {
   const byVehicle = new Map<number, FastagRead[]>()
-  for (const read of kept) {
+  for (const read of reads) {
     const list = byVehicle.get(read.vehicle_id) || []
     list.push(read)
     byVehicle.set(read.vehicle_id, list)
@@ -489,13 +494,26 @@ function buildTripExportRows(
   for (const list of byVehicle.values()) {
     list.sort((a, b) => String(a.reader_read_time || '').localeCompare(String(b.reader_read_time || '')) || a.id - b.id)
   }
+  return byVehicle
+}
+
+function buildTripExportRows(
+  vehicles: FastagVehicle[],
+  reads: FastagRead[],
+  filters: ExportFilters = {},
+  sourceName?: (batchId: number) => string,
+  uploadedAt?: (batchId: number) => string,
+) {
+  const rawByVehicle = groupReadsByVehicle(reads)
+  const byVehicle = groupReadsByVehicle(dropReversePasses(vehicles, reads))
   const hasReadFilter = Boolean(filters.plaza || filters.from || filters.to || filters.fromTime || filters.toTime || filters.heading)
   let tollCount = 0
   for (const vehicle of vehicles) {
     const planned = storedTolls(vehicle.planned_tolls)
     const mine = byVehicle.get(vehicle.id) || []
-    const filled = tripExportReads(planned, mine)
-    tollCount = Math.max(tollCount, planned.length || filled.length)
+    const rawMine = rawByVehicle.get(vehicle.id) || []
+    const filled = tripExportReads(planned, mine.length ? mine : rawMine)
+    tollCount = Math.max(tollCount, planned.length || filled.length || rawMine.length)
   }
   tollCount = Math.min(Math.max(tollCount, 1), MAX_PLANNED_TOLLS)
 
@@ -504,9 +522,10 @@ function buildTripExportRows(
     if (!vehicleMatchesTripExport(vehicle, filters)) return
     const planned = storedTolls(vehicle.planned_tolls)
     const mine = byVehicle.get(vehicle.id) || []
-    const filled = tripExportReads(planned, mine)
+    const rawMine = rawByVehicle.get(vehicle.id) || []
+    const filled = tripExportReads(planned, mine.length ? mine : rawMine)
     if (hasReadFilter) {
-      const check = filled.length ? filled : mine
+      const check = filled.length ? filled : (mine.length ? mine : rawMine)
       if (!check.some((read) => matchesExport(read, filters))) return
     }
     const loaded = String(vehicle.loaded_at || '')
@@ -536,7 +555,7 @@ function buildTripExportRows(
       row[`Toll ${slot + 1}`] = toll?.name || read?.toll_plaza_name || ''
       row[`Toll ${slot + 1} Update`] = read ? formatTollUpdate(read) : ''
     }
-    row.Status = tripStatusLabel(filled.length, mine.length)
+    row.Status = tripStatusLabel(vehicle, filled.length, rawMine.length)
     rows.push(row)
   })
   rows.forEach((row, index) => { row['S.No.'] = index + 1 })
@@ -545,12 +564,17 @@ function buildTripExportRows(
 
 function tripExportReads(planned: PlannedToll[], mine: FastagRead[]) {
   if (!planned.length) return mine
-  return matchReadsToPlanned(planned, mine.map((read) => ({
+  const mapped = mine.map((read) => ({
     time: read.reader_read_time,
     name: read.toll_plaza_name,
     geocode: read.toll_plaza_geocode,
     read,
-  }))).map((item) => item.read)
+  }))
+  const matched = matchReadsToPlanned(planned, mapped).map((item) => item.read)
+  if (matched.length) return matched
+  // Keep stored reads when names did not rematch, but never put reverse passes into Update columns.
+  if (tollPassIsReverse(planned, mapped)) return []
+  return mine
 }
 
 function emptyTripExportRow(tollCount: number, withSource = false) {
