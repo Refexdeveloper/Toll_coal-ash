@@ -419,10 +419,9 @@ function formatTollUpdate(read: Pick<FastagRead, 'reader_read_time' | 'toll_plaz
   return [time, location].filter(Boolean).join(' | ')
 }
 
-function tripStatusLabel(vehicle: FastagVehicle, plannedCount: number, filledCount: number) {
-  if (vehicle.status === 'ok' && filledCount > 0 && (!plannedCount || filledCount >= plannedCount)) {
-    return 'Completed'
-  }
+function tripStatusLabel(filledCount: number, storedCount = 0) {
+  // Any fetched toll read means the trip has toll data, even if planned slots are only partly matched.
+  if (filledCount > 0 || storedCount > 0) return 'Completed'
   return 'Toll not fetched'
 }
 
@@ -519,7 +518,7 @@ function buildTripExportRows(vehicles: FastagVehicle[], reads: FastagRead[], fil
       row[`Toll ${slot + 1}`] = toll?.name || read?.toll_plaza_name || ''
       row[`Toll ${slot + 1} Update`] = read ? formatTollUpdate(read) : ''
     }
-    row.Status = tripStatusLabel(vehicle, planned.length, filled.length)
+    row.Status = tripStatusLabel(filled.length, mine.length)
     rows.push(row)
   })
   rows.forEach((row, index) => { row['S.No.'] = index + 1 })
