@@ -420,11 +420,24 @@ function formatTollUpdate(read: Pick<FastagRead, 'reader_read_time' | 'toll_plaz
 }
 
 function tripStatusLabel(vehicle: FastagVehicle, plannedCount: number, filledCount: number) {
-  if (vehicle.status === 'ok' && (!plannedCount || filledCount >= plannedCount)) return 'Completed'
-  if (vehicle.status === 'ok') return 'Not completed'
-  if (/nested response failed/i.test(vehicle.error_message || '')) return 'Toll not fetched'
+  if (vehicle.status === 'ok' && filledCount > 0 && (!plannedCount || filledCount >= plannedCount)) {
+    return 'Completed'
+  }
+  return 'Toll not fetched'
+}
+
+function tripErrorReason(vehicle: Pick<FastagVehicle, 'status' | 'error_message'>) {
   if (vehicle.status === 'pending') return 'Not fetched yet'
-  return vehicle.error_message || 'Not completed'
+  if (vehicle.status === 'empty') return 'No toll reads returned'
+  const message = String(vehicle.error_message || '').trim()
+  if (!message) return 'Toll not fetched'
+  if (/nested response failed/i.test(message)) return 'Toll not fetched'
+  if (/timed out/i.test(message)) return 'FASTag API timed out'
+  if (/no toll reads/i.test(message)) return 'No toll reads in range'
+  if (/reverse of the order/i.test(message)) return 'Tolls passed in reverse order'
+  if (/loading date is required/i.test(message)) return 'Loading date missing'
+  if (/did not match|no toll reads matched/i.test(message)) return 'Toll names did not match this trip'
+  return message
 }
 
 function vehicleMatchesTripExport(vehicle: FastagVehicle, filters: ExportFilters) {
@@ -467,15 +480,8 @@ function buildTripExportRows(vehicles: FastagVehicle[], reads: FastagRead[], fil
   for (const vehicle of vehicles) {
     const planned = storedTolls(vehicle.planned_tolls)
     const mine = byVehicle.get(vehicle.id) || []
-    const matched = planned.length
-      ? matchReadsToPlanned(planned, mine.map((read) => ({
-        time: read.reader_read_time,
-        name: read.toll_plaza_name,
-        geocode: read.toll_plaza_geocode,
-        read,
-      }))).map((item) => item.read)
-      : []
-    tollCount = Math.max(tollCount, planned.length || matched.length)
+    const filled = tripExportReads(planned, mine)
+    tollCount = Math.max(tollCount, planned.length || filled.length)
   }
   tollCount = Math.min(Math.max(tollCount, 1), MAX_PLANNED_TOLLS)
 
@@ -484,16 +490,9 @@ function buildTripExportRows(vehicles: FastagVehicle[], reads: FastagRead[], fil
     if (!vehicleMatchesTripExport(vehicle, filters)) return
     const planned = storedTolls(vehicle.planned_tolls)
     const mine = byVehicle.get(vehicle.id) || []
-    const matched = planned.length
-      ? matchReadsToPlanned(planned, mine.map((read) => ({
-        time: read.reader_read_time,
-        name: read.toll_plaza_name,
-        geocode: read.toll_plaza_geocode,
-        read,
-      }))).map((item) => item.read)
-      : []
+    const filled = tripExportReads(planned, mine)
     if (hasReadFilter) {
-      const check = matched.length ? matched : mine
+      const check = filled.length ? filled : mine
       if (!check.some((read) => matchesExport(read, filters))) return
     }
     const loaded = String(vehicle.loaded_at || '')
@@ -511,12 +510,13 @@ function buildTripExportRows(vehicles: FastagVehicle[], reads: FastagRead[], fil
       To: vehicle.to_location || '',
     }
     if (sourceName) row.Source = sourceName(vehicle.batch_id)
-    const slots = planned.length ? planned : matched.map((read) => ({ name: read.toll_plaza_name || '', geocode: read.toll_plaza_geocode, at: null }))
-    const filled = planned.length ? matched : []
+    const slots = planned.length
+      ? planned
+      : filled.map((read) => ({ name: read.toll_plaza_name || '', geocode: read.toll_plaza_geocode, at: null }))
     for (let slot = 0; slot < tollCount; slot += 1) {
       const toll = slots[slot]
       const read = filled[slot]
-      row[`Toll ${slot + 1}`] = toll?.name || ''
+      row[`Toll ${slot + 1}`] = toll?.name || read?.toll_plaza_name || ''
       row[`Toll ${slot + 1} Update`] = read ? formatTollUpdate(read) : ''
     }
     row.Status = tripStatusLabel(vehicle, planned.length, filled.length)
@@ -524,6 +524,16 @@ function buildTripExportRows(vehicles: FastagVehicle[], reads: FastagRead[], fil
   })
   rows.forEach((row, index) => { row['S.No.'] = index + 1 })
   return { rows, tollCount }
+}
+
+function tripExportReads(planned: PlannedToll[], mine: FastagRead[]) {
+  if (!planned.length) return mine
+  return matchReadsToPlanned(planned, mine.map((read) => ({
+    time: read.reader_read_time,
+    name: read.toll_plaza_name,
+    geocode: read.toll_plaza_geocode,
+    read,
+  }))).map((item) => item.read)
 }
 
 function emptyTripExportRow(tollCount: number, withSource = false) {
@@ -1816,11 +1826,6 @@ export async function notCompletedTripsWorkbook(rawIds: number[]) {
      ORDER BY b.id DESC, v.id`,
     ids,
   )
-  const reason = (row: FastagVehicle) => {
-    if (row.status === 'pending') return 'Not fetched yet'
-    const message = row.error_message || 'No toll data'
-    return /nested response failed/i.test(message) ? 'Toll not fetched' : message
-  }
   const stamp = stampParts()
   const sheet = XLSX.utils.json_to_sheet(rows.length ? rows.map((row, index) => ({
     'S.No': index + 1,
@@ -1831,12 +1836,26 @@ export async function notCompletedTripsWorkbook(rawIds: number[]) {
     'Loading time': row.loaded_at || '',
     From: row.from_location || '',
     To: row.to_location || '',
-    Reason: reason(row),
-  })) : [{ 'S.No': '', Sheet: '', Vehicle: '', Project: '', 'Challan ID': '', 'Loading time': '', From: '', To: '', Reason: '' }])
+    Status: 'Toll not fetched',
+    Message: String(row.error_message || '').trim() || 'No toll data',
+    Reason: tripErrorReason(row),
+  })) : [{
+    'S.No': '',
+    Sheet: '',
+    Vehicle: '',
+    Project: '',
+    'Challan ID': '',
+    'Loading time': '',
+    From: '',
+    To: '',
+    Status: '',
+    Message: '',
+    Reason: '',
+  }])
   const book = XLSX.utils.book_new()
-  XLSX.utils.book_append_sheet(book, sheet, 'Not completed trips')
+  XLSX.utils.book_append_sheet(book, sheet, 'Error logs')
   return {
-    filename: `fastag-not-completed-${stamp.file}.xlsx`,
+    filename: `fastag-error-logs-${stamp.file}.xlsx`,
     buffer: XLSX.write(book, { type: 'buffer', bookType: 'xlsx' }) as Buffer,
     count: rows.length,
   }

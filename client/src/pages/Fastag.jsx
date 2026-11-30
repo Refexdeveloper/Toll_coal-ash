@@ -1092,9 +1092,11 @@ export default function Fastag() {
             <button type="button" className="btn btn-default btn-sm" title="Download the Excel files that were uploaded" disabled={!uploadedIds.length || busy === "file"} onClick={() => downloadUploaded(uploadedIds)}>
               {busy === "file" ? "Downloading…" : "Download uploaded"}
             </button>
-            <button type="button" className="btn btn-default btn-sm" title="Download vehicle numbers that have no toll data" disabled={!pickedSheetIds.length || busy === "not-completed"} onClick={() => downloadNotCompleted(pickedSheetIds)}>
-              {busy === "not-completed" ? "Downloading…" : "Download not completed"}
-            </button>
+            {isAdmin ? (
+              <button type="button" className="btn btn-default btn-sm" title="Download error logs with messages and reasons" disabled={!pickedSheetIds.length || busy === "not-completed"} onClick={() => downloadNotCompleted(pickedSheetIds)}>
+                {busy === "not-completed" ? "Downloading…" : "Download error logs"}
+              </button>
+            ) : null}
             {batch ? (
               <button type="button" className="btn btn-theme btn-sm" title={sheetIds.length === 1 ? "Fetch toll data for this sheet" : "Select one sheet to fetch toll data"} disabled={running || busy === "lookup" || sheetIds.length !== 1} onClick={fetchBatch}>
                 {running ? "Fetching…" : "Fetch toll data"}
@@ -1194,8 +1196,8 @@ export default function Fastag() {
                       {row.source === "manual" ? null : (
                         <button type="button" className="btn btn-default btn-sm" disabled={busy === "file"} onClick={() => downloadUploaded([row.id])}>Download</button>
                       )}
-                      {Number(row.vehicle_count || 0) > Number(row.ok_count || 0) ? (
-                        <button type="button" className="btn btn-default btn-sm" title="Vehicle numbers with no toll data" disabled={busy === "not-completed"} onClick={() => downloadNotCompleted([row.id])}>Error Excel</button>
+                      {isAdmin && Number(row.vehicle_count || 0) > Number(row.ok_count || 0) ? (
+                        <button type="button" className="btn btn-default btn-sm" title="Download error logs with messages and reasons" disabled={busy === "not-completed"} onClick={() => downloadNotCompleted([row.id])}>Error logs</button>
                       ) : null}
                     </div>
                   </td>

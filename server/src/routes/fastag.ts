@@ -3,7 +3,7 @@ import multer from 'multer'
 import { fail, okItem, okList } from '../utils/response.js'
 import { countActivity, listActivity, logAction } from '../services/actionLog.js'
 import { closeTripIssues, exportTripChecks, tripAudit } from '../services/audit.js'
-import { can, hasPermission } from '../middleware/auth.js'
+import { can, hasPermission, requireAdmin } from '../middleware/auth.js'
 import {
   createBatch,
   extractSheetRows,
@@ -224,7 +224,7 @@ router.post('/batches/export', async (req, res) => {
   }
 })
 
-router.post('/batches/not-completed', async (req, res) => {
+router.post('/batches/not-completed', requireAdmin, async (req, res) => {
   try {
     const ids = parseBatchIds(req.body?.ids)
     const file = await notCompletedTripsWorkbook(ids)
@@ -234,13 +234,13 @@ router.post('/batches/not-completed', async (req, res) => {
       actionType: 'export',
       itemType: 'fastag_batch',
       itemId: ids.join(','),
-      note: `Exported ${file.count} not completed trips to ${file.filename}`,
+      note: `Exported ${file.count} error log row${file.count === 1 ? '' : 's'} to ${file.filename}`,
     })
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     res.setHeader('Content-Disposition', `attachment; filename="${file.filename}"`)
     return res.send(file.buffer)
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Could not download not completed trips'
+    const message = error instanceof Error ? error.message : 'Could not download error logs'
     return fail(res, message)
   }
 })
