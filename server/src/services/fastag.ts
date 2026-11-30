@@ -463,7 +463,22 @@ function vehicleMatchesTripExport(vehicle: FastagVehicle, filters: ExportFilters
   return true
 }
 
-function buildTripExportRows(vehicles: FastagVehicle[], reads: FastagRead[], filters: ExportFilters = {}, sourceName?: (batchId: number) => string) {
+function uploadStampParts(raw: string | null | undefined) {
+  const text = String(raw || '').trim().replace('T', ' ')
+  if (!text) return { date: '', time: '' }
+  return {
+    date: /^\d{4}-\d{2}-\d{2}/.test(text) ? text.slice(0, 10) : '',
+    time: text.length >= 19 ? text.slice(11, 19) : (text.length >= 16 ? text.slice(11, 16) : ''),
+  }
+}
+
+function buildTripExportRows(
+  vehicles: FastagVehicle[],
+  reads: FastagRead[],
+  filters: ExportFilters = {},
+  sourceName?: (batchId: number) => string,
+  uploadedAt?: (batchId: number) => string,
+) {
   const kept = dropReversePasses(vehicles, reads)
   const byVehicle = new Map<number, FastagRead[]>()
   for (const read of kept) {
@@ -495,6 +510,7 @@ function buildTripExportRows(vehicles: FastagVehicle[], reads: FastagRead[], fil
       if (!check.some((read) => matchesExport(read, filters))) return
     }
     const loaded = String(vehicle.loaded_at || '')
+    const uploaded = uploadStampParts(uploadedAt?.(vehicle.batch_id))
     const row: Record<string, string | number> = {
       'S.No.': index + 1,
       Date: loaded.slice(0, 10),
@@ -504,6 +520,8 @@ function buildTripExportRows(vehicles: FastagVehicle[], reads: FastagRead[], fil
       'Vehicle No.': vehicle.vehicle_reg_no,
       'Vehicle Owner': '',
       'Loading Time': loaded.length >= 16 ? loaded.slice(11, 19) : '',
+      'Uploaded Date': uploaded.date,
+      'Uploaded Time': uploaded.time,
       Chainage: '',
       From: vehicle.from_location || '',
       To: vehicle.to_location || '',
@@ -546,6 +564,8 @@ function emptyTripExportRow(tollCount: number, withSource = false) {
     'Vehicle No.': '',
     'Vehicle Owner': '',
     'Loading Time': '',
+    'Uploaded Date': '',
+    'Uploaded Time': '',
     Chainage: '',
     From: '',
     To: '',
@@ -1864,7 +1884,8 @@ export async function exportBatchExcel(id: number, filters: ExportFilters = {}, 
   const detail = await getBatchDetail(id)
   if (!detail) return null
   const stamp = stampParts()
-  const built = buildTripExportRows(detail.vehicles, detail.reads, filters)
+  const uploadedAt = () => detail.batch.created_at || ''
+  const built = buildTripExportRows(detail.vehicles, detail.reads, filters, undefined, uploadedAt)
   const sheet = XLSX.utils.json_to_sheet(built.rows.length ? built.rows : [emptyTripExportRow(built.tollCount)])
   const book = XLSX.utils.book_new()
   XLSX.utils.book_append_sheet(book, sheet, 'Trip tolls')
@@ -1885,8 +1906,15 @@ export async function exportBatchesExcel(rawIds: number[], filters: ExportFilter
     batch.id,
     batch.source === 'manual' ? `Search ${batch.filename}` : batch.filename,
   ]))
+  const uploaded = new Map(detail.batches.map((batch) => [batch.id, batch.created_at || '']))
   const stamp = stampParts()
-  const built = buildTripExportRows(detail.vehicles, detail.reads, filters, (batchId) => names.get(batchId) || '')
+  const built = buildTripExportRows(
+    detail.vehicles,
+    detail.reads,
+    filters,
+    (batchId) => names.get(batchId) || '',
+    (batchId) => uploaded.get(batchId) || '',
+  )
   const sheet = XLSX.utils.json_to_sheet(built.rows.length ? built.rows : [emptyTripExportRow(built.tollCount, true)])
   const book = XLSX.utils.book_new()
   XLSX.utils.book_append_sheet(book, sheet, 'Trip tolls')
@@ -2018,13 +2046,22 @@ export async function exportReadsByIds(rawIds: number[], _includeDirection = fal
       vehicleIds,
     )
     : reads
+  const batchIds = [...new Set(vehicles.map((vehicle) => Number(vehicle.batch_id)).filter((id) => id > 0))]
+  const uploaded = new Map<number, string>()
+  if (batchIds.length) {
+    const batches = await all<Pick<FastagBatch, 'id' | 'created_at'>>(
+      `SELECT id, created_at FROM fastag_batches WHERE id IN (${batchIds.map(() => '?').join(', ')})`,
+      batchIds,
+    )
+    for (const batch of batches) uploaded.set(batch.id, batch.created_at || '')
+  }
   const order = new Map<number, number>()
   reads.forEach((read, index) => {
     if (!order.has(read.vehicle_id)) order.set(read.vehicle_id, index)
   })
   vehicles.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0))
   const stamp = stampParts()
-  const built = buildTripExportRows(vehicles, vehicleReads)
+  const built = buildTripExportRows(vehicles, vehicleReads, {}, undefined, (batchId) => uploaded.get(batchId) || '')
   const sheet = XLSX.utils.json_to_sheet(built.rows.length ? built.rows : [emptyTripExportRow(built.tollCount)])
   const book = XLSX.utils.book_new()
   XLSX.utils.book_append_sheet(book, sheet, 'Trip tolls')
