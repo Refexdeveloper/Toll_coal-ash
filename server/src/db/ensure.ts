@@ -44,6 +44,25 @@ export async function ensureAppColumns() {
   if (!(await columnExists('fastag_batches', 'source_file'))) {
     await run(`ALTER TABLE fastag_batches ADD COLUMN source_file LONGBLOB NULL AFTER filename`)
   }
+  await run(`
+    CREATE TABLE IF NOT EXISTS fastag_runs (
+      id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+      batch_id INT UNSIGNED NOT NULL,
+      kind VARCHAR(16) NOT NULL DEFAULT 'fetch',
+      actor_email VARCHAR(191) NULL,
+      started_at DATETIME NOT NULL,
+      finished_at DATETIME NULL,
+      PRIMARY KEY (id),
+      KEY idx_fastag_runs_batch (batch_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `)
+  const runId = await get<{ Extra: string }>(`SHOW COLUMNS FROM fastag_runs LIKE 'id'`)
+  if (runId && !/auto_increment/i.test(String(runId.Extra || ''))) {
+    const maxRun = await get<{ maxId: number | null }>(`SELECT COALESCE(MAX(id), 0) AS maxId FROM fastag_runs`)
+    await run(`ALTER TABLE fastag_runs MODIFY id INT UNSIGNED NOT NULL AUTO_INCREMENT`)
+    const next = Number(maxRun?.maxId || 0) + 1
+    if (next > 1) await run(`ALTER TABLE fastag_runs AUTO_INCREMENT = ${next}`)
+  }
   if (!(await columnExists('fastag_reads', 'project_name'))) {
     await run(`ALTER TABLE fastag_reads ADD COLUMN project_name VARCHAR(191) NULL AFTER vehicle_reg_no`)
   }
