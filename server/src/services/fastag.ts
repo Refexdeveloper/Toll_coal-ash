@@ -419,22 +419,9 @@ function formatTollUpdate(read: Pick<FastagRead, 'reader_read_time' | 'toll_plaz
   return [time, location].filter(Boolean).join(' | ')
 }
 
-function tripStatusLabel(
-  vehicle: Pick<FastagVehicle, 'status' | 'read_count'>,
-  filledCount: number,
-  storedCount = 0,
-) {
-  // Completed when tolls were fetched/stored for this trip — even if export rematch
-  // drops reverse passes or only fills some planned slots.
-  if (
-    filledCount > 0
-    || storedCount > 0
-    || vehicle.status === 'ok'
-    || Number(vehicle.read_count || 0) > 0
-  ) {
-    return 'Completed'
-  }
-  return 'Toll not fetched'
+function tripStatusLabel(filledCount: number) {
+  // Status follows what the Excel actually shows in Toll Update columns.
+  return filledCount > 0 ? 'Completed' : 'Toll not fetched'
 }
 
 function tripErrorReason(vehicle: Pick<FastagVehicle, 'status' | 'error_message'>) {
@@ -555,7 +542,7 @@ function buildTripExportRows(
       row[`Toll ${slot + 1}`] = toll?.name || read?.toll_plaza_name || ''
       row[`Toll ${slot + 1} Update`] = read ? formatTollUpdate(read) : ''
     }
-    row.Status = tripStatusLabel(vehicle, filled.length, rawMine.length)
+    row.Status = tripStatusLabel(filled.length)
     rows.push(row)
   })
   rows.forEach((row, index) => { row['S.No.'] = index + 1 })
@@ -563,6 +550,7 @@ function buildTripExportRows(
 }
 
 function tripExportReads(planned: PlannedToll[], mine: FastagRead[]) {
+  if (!mine.length) return []
   if (!planned.length) return mine
   const mapped = mine.map((read) => ({
     time: read.reader_read_time,
@@ -570,11 +558,8 @@ function tripExportReads(planned: PlannedToll[], mine: FastagRead[]) {
     geocode: read.toll_plaza_geocode,
     read,
   }))
-  const matched = matchReadsToPlanned(planned, mapped).map((item) => item.read)
-  if (matched.length) return matched
-  // Keep stored reads when names did not rematch, but never put reverse passes into Update columns.
-  if (tollPassIsReverse(planned, mapped)) return []
-  return mine
+  // Only count reads that match the planned outbound tolls for Update + Status.
+  return matchReadsToPlanned(planned, mapped).map((item) => item.read)
 }
 
 function emptyTripExportRow(tollCount: number, withSource = false) {
