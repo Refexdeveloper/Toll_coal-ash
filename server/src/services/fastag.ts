@@ -419,6 +419,14 @@ function formatTollUpdate(read: Pick<FastagRead, 'reader_read_time' | 'toll_plaz
   return [time, location].filter(Boolean).join(' | ')
 }
 
+function usableTollRead(read: Pick<FastagRead, 'reader_read_time' | 'toll_plaza_name' | 'toll_plaza_geocode'>) {
+  return Boolean(
+    String(read.reader_read_time || '').trim()
+    || String(read.toll_plaza_name || '').trim()
+    || String(read.toll_plaza_geocode || '').trim(),
+  )
+}
+
 function tripStatusLabel(filledCount: number) {
   // Status follows what the Excel actually shows in Toll Update columns.
   return filledCount > 0 ? 'Completed' : 'Toll not fetched'
@@ -550,9 +558,10 @@ function buildTripExportRows(
 }
 
 function tripExportReads(planned: PlannedToll[], mine: FastagRead[]) {
-  if (!mine.length) return []
-  if (!planned.length) return mine
-  const mapped = mine.map((read) => ({
+  const usable = mine.filter(usableTollRead)
+  if (!usable.length) return []
+  if (!planned.length) return usable
+  const mapped = usable.map((read) => ({
     time: read.reader_read_time,
     name: read.toll_plaza_name,
     geocode: read.toll_plaza_geocode,
