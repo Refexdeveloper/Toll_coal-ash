@@ -414,7 +414,11 @@ function sheetTollGroups(header: string[]) {
 }
 
 function formatTollUpdate(read: Pick<FastagRead, 'reader_read_time' | 'toll_plaza_geocode' | 'toll_plaza_name'>) {
-  const time = String(read.reader_read_time || '').trim()
+  const raw = String(read.reader_read_time || '').trim().replace('T', ' ')
+  const match = raw.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?))?/)
+  const time = match
+    ? `${match[3]}/${match[2]}/${match[1]}${match[4] ? ` ${match[4]}` : ''}`
+    : raw
   const location = String(read.toll_plaza_geocode || read.toll_plaza_name || '').trim()
   return [time, location].filter(Boolean).join(' | ')
 }
@@ -470,11 +474,18 @@ function vehicleMatchesTripExport(vehicle: FastagVehicle, filters: ExportFilters
   return true
 }
 
+function formatExportDate(raw: string | null | undefined) {
+  const text = String(raw || '').trim().replace('T', ' ')
+  const match = text.match(/^(\d{4})-(\d{2})-(\d{2})/)
+  if (!match) return ''
+  return `${match[3]}/${match[2]}/${match[1]}`
+}
+
 function uploadStampParts(raw: string | null | undefined) {
   const text = String(raw || '').trim().replace('T', ' ')
   if (!text) return { date: '', time: '' }
   return {
-    date: /^\d{4}-\d{2}-\d{2}/.test(text) ? text.slice(0, 10) : '',
+    date: formatExportDate(text),
     time: text.length >= 19 ? text.slice(11, 19) : (text.length >= 16 ? text.slice(11, 16) : ''),
   }
 }
@@ -527,7 +538,7 @@ function buildTripExportRows(
     const uploaded = uploadStampParts(uploadedAt?.(vehicle.batch_id))
     const row: Record<string, string | number> = {
       'S.No.': index + 1,
-      Date: loaded.slice(0, 10),
+      Date: formatExportDate(loaded),
       'Project Name': vehicle.project_name || '',
       'Project Site': '',
       'Challan No': vehicle.challan_id || '',
